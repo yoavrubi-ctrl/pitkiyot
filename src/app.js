@@ -247,6 +247,7 @@ function pauseTimerMode() {
 function startOrResumeTimerMode() {
   if (state.screen !== 'timer_mode') return;
   unlockAudio();
+  state.ui.confirmTimerReset = false;
   if (state.timerMode.status === 'finished' || state.timerMode.remainingMs <= 0) {
     resetTimerClock(state);
   }
@@ -1211,12 +1212,26 @@ function renderTimerMode() {
           <button
             id="btn-timer-reset"
             class="btn btn-soft"
-            data-action="timer-reset"
+            data-action="timer-reset-ask"
             ${tm.status === 'idle' && !tm.isCarryover && tm.remainingMs === TURN_DURATION_MS ? 'disabled' : ''}
           >
             איפוס לדקה
           </button>
         </div>
+
+        ${
+          state.ui.confirmTimerReset
+            ? `
+              <div class="confirm-box" style="width:100%;" role="alertdialog" aria-label="אישור איפוס שעון">
+                <p>לאפס את השעון לדקה חדשה? הזמן שנשאר (${formatClock(tm.remainingMs)}) יימחק.</p>
+                <div class="confirm-row">
+                  <button id="btn-timer-reset-cancel" class="btn btn-secondary btn-sm" data-action="timer-reset-cancel">ביטול</button>
+                  <button id="btn-timer-reset-confirm" class="btn btn-danger-outline btn-sm" data-action="timer-reset-confirm">אפס לדקה</button>
+                </div>
+              </div>
+            `
+            : ''
+        }
       </section>
 
       <section class="score-counter-card">
@@ -1706,6 +1721,7 @@ appEl.addEventListener('click', (event) => {
     case 'timer-set-round':
       stopTimerLoop();
       releaseWakeLock();
+      state.ui.confirmTimerReset = false;
       setTimerRound(state, Number(target.dataset.roundIndex));
       persist();
       render();
@@ -1715,12 +1731,14 @@ appEl.addEventListener('click', (event) => {
       if (state.timerMode.status === 'running') {
         pauseTimerMode();
       }
+      state.ui.confirmTimerReset = false;
       state.game.teamIndex = Number(target.dataset.teamIndex);
       persist();
       render();
       break;
 
     case 'timer-toggle':
+      state.ui.confirmTimerReset = false;
       if (state.timerMode.status === 'running') {
         pauseTimerMode();
       } else {
@@ -1728,9 +1746,23 @@ appEl.addEventListener('click', (event) => {
       }
       break;
 
-    case 'timer-reset':
+    case 'timer-reset-ask':
+      if (state.timerMode.status === 'running') {
+        pauseTimerMode();
+      }
+      state.ui.confirmTimerReset = true;
+      render();
+      break;
+
+    case 'timer-reset-cancel':
+      state.ui.confirmTimerReset = false;
+      render();
+      break;
+
+    case 'timer-reset-confirm':
       stopTimerLoop();
       releaseWakeLock();
+      state.ui.confirmTimerReset = false;
       resetTimerClock(state);
       playPause(state.muted);
       persist();
@@ -1759,6 +1791,7 @@ appEl.addEventListener('click', (event) => {
     case 'timer-next-turn':
       stopTimerLoop();
       releaseWakeLock();
+      state.ui.confirmTimerReset = false;
       commitTimerTurn(state, true);
       persist();
       render();
@@ -1770,6 +1803,7 @@ appEl.addEventListener('click', (event) => {
       }
       stopTimerLoop();
       releaseWakeLock();
+      state.ui.confirmTimerReset = false;
       const outcome = advanceTimerRound(state, true);
       playRoundComplete(state.muted);
       if (outcome === 'next_round' && state.timerMode.isCarryover) {
