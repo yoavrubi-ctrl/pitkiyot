@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pitkiyot-v2';
+const CACHE_NAME = 'pitkiyot-v3';
 const ASSETS = [
   './',
   './index.html',

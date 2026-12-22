@@ -3,6 +3,7 @@
  */
 
 let audioCtx = null;
+let masterCompressor = null;
 
 function getCtx() {
   if (typeof window === 'undefined') return null;
@@ -17,8 +18,27 @@ function getCtx() {
   return audioCtx;
 }
 
+function getMasterOut(ctx) {
+  if (!masterCompressor || masterCompressor.context !== ctx) {
+    if (typeof ctx.createDynamicsCompressor === 'function') {
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.setValueAtTime(-10, ctx.currentTime);
+      comp.knee.setValueAtTime(6, ctx.currentTime);
+      comp.ratio.setValueAtTime(12, ctx.currentTime);
+      comp.attack.setValueAtTime(0.002, ctx.currentTime);
+      comp.release.setValueAtTime(0.12, ctx.currentTime);
+      comp.connect(ctx.destination);
+      masterCompressor = comp;
+    } else {
+      return ctx.destination;
+    }
+  }
+  return masterCompressor;
+}
+
 export function unlockAudio() {
-  getCtx();
+  const ctx = getCtx();
+  if (ctx) getMasterOut(ctx);
 }
 
 export function triggerHaptic(pattern) {
@@ -50,7 +70,7 @@ function tone({ freq, duration = 0.12, type = 'sine', volume = 0.16, delay = 0, 
   gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
 
   osc.connect(gain);
-  gain.connect(ctx.destination);
+  gain.connect(getMasterOut(ctx));
 
   osc.start(start);
   osc.stop(start + duration + 0.02);
@@ -77,20 +97,62 @@ export function playPause(muted) {
 }
 
 export function playTick(muted, urgent = false) {
-  if (urgent) triggerHaptic(15);
+  if (urgent) triggerHaptic(22);
   if (muted) return;
   if (urgent) {
-    tone({ freq: 1040, duration: 0.055, type: 'triangle', volume: 0.13 });
+    tone({ freq: 1080, duration: 0.075, type: 'triangle', volume: 0.28 });
   } else {
     tone({ freq: 720, duration: 0.04, type: 'sine', volume: 0.07 });
   }
 }
 
 export function playBuzzer(muted) {
-  triggerHaptic([180, 60, 180]);
+  triggerHaptic([300, 80, 300, 80, 260]);
   if (muted) return;
-  tone({ freq: 196, freqEnd: 175, duration: 0.42, type: 'sawtooth', volume: 0.13, delay: 0 });
-  tone({ freq: 147, freqEnd: 132, duration: 0.42, type: 'square', volume: 0.06, delay: 0 });
+
+  const ctx = getCtx();
+  if (!ctx) return;
+
+  const out = getMasterOut(ctx);
+  const start = ctx.currentTime;
+  const duration = 1.1;
+
+  // באס + שכבות מיד/גבוהות שחודרות רמקול של טלפון בעוצמה מלאה בלי עיוות
+  const bus = ctx.createGain();
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.setValueAtTime(3600, start);
+  filter.Q.setValueAtTime(1.2, start);
+
+  // עלייה מיידית, החזקה חזקה לאורך כ-0.9 שניות ודעיכה נקייה
+  bus.gain.setValueAtTime(0.0001, start);
+  bus.gain.exponentialRampToValueAtTime(0.95, start + 0.015);
+  bus.gain.setValueAtTime(0.95, start + 0.92);
+  bus.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+
+  bus.connect(filter);
+  filter.connect(out);
+
+  const layers = [
+    { freq: 185, freqEnd: 172, type: 'sawtooth', gain: 0.42 }, // גוף באס עבה
+    { freq: 247, freqEnd: 230, type: 'square', gain: 0.28 },   // דיסוננס באזר קלאסי
+    { freq: 554, freqEnd: 525, type: 'sawtooth', gain: 0.34 }, // עוצמה לרמקולי מובייל
+    { freq: 740, freqEnd: 702, type: 'sawtooth', gain: 0.26 }, // נוכחות חדה בחדר רועש
+    { freq: 1108, freqEnd: 1048, type: 'triangle', gain: 0.18 }, // הדגשה עליונה
+  ];
+
+  for (const layer of layers) {
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = layer.type;
+    osc.frequency.setValueAtTime(layer.freq, start);
+    osc.frequency.exponentialRampToValueAtTime(layer.freqEnd, start + duration);
+    g.gain.setValueAtTime(layer.gain, start);
+    osc.connect(g);
+    g.connect(bus);
+    osc.start(start);
+    osc.stop(start + duration + 0.03);
+  }
 }
 
 export function playRoundComplete(muted) {
