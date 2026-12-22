@@ -1,0 +1,241 @@
+rules_version = '2';
+
+// Assumed Data Model (ephemeral zero-login shared party game rooms, 2-hour TTL):
+//   /rooms/{code} (ID: 4 digits ^[0-9]{4}$)
+//     code: string (4 digits, immutable), status: 'open'|'closed', salt: string (hex, 16..64 chars, immutable),
+//     notesPerPlayer: int (1..10, immutable), selectedCategoryIds: list<string> (valid IDs, 1..5, immutable),
+//     totalNotes: int (0..300), createdAt: timestamp (immutable), expiresAt: timestamp (<= now + 2h10m, immutable)
+//   /rooms/{code}/players/{playerId} (ID: client ID 3..64 chars)
+//     id: string (== playerId), name: string (1..24 chars), isHost: bool (immutable),
+//     noteCount: int (0..room.notesPerPlayer), done: bool, joinedAt: timestamp (immutable), expiresAt: timestamp (immutable)
+//   /rooms/{code}/hashes/{hashId} (ID: lowercase hex SHA-256 ^[a-f0-9]{64}$)
+//     authorId: string (3..64 chars, immutable), expiresAt: timestamp (immutable)
+//   /rooms/{code}/notes/{noteId} (ID: client ID 3..64 chars)
+//     id: string (== noteId), text: string (1..48 chars), authorId: string (3..64 chars),
+//     source: 'player'|'bank', hash: string (^[a-f0-9]{64}$), createdAt: timestamp, expiresAt: timestamp
+//
+// Access Matrix (EXPLICIT user request: "ללא התחברות בכלל" — zero-login shared ephemeral rooms):
+//   /rooms/{code}: get by exact 4-digit code only; list: DENY;
+//     create: valid schema, status == 'open', totalNotes == 0, valid expiry (<= now + 2h10m);
+//     update: valid schema, only while unexpired & open (status open->open with totalNotes +/-1 or open->closed),
+//             OR overwriting a truly expired room code (!isRoomUnexpired) to start fresh;
+//     delete: DENY (handled by Firestore 2-hour TTL policy on expiresAt).
+//   /rooms/{code}/players/{playerId}: get/list scoped to existing unexpired room;
+//     create/update/delete: valid schema, noteCount <= room.notesPerPlayer, immutable fields locked.
+//   /rooms/{code}/hashes/{hashId}: get by exact salted SHA-256 only; list: DENY;
+//     create: atomic create-only while room open & unexpired; update: DENY; delete: unexpired room cleanup/undo.
+//   /rooms/{code}/notes/{noteId}: get/list scoped to existing unexpired room (aligned with deleteNoteFromRoom tx.get);
+//     create: valid schema + paired hash existsAfter with matching authorId; update: DENY; delete: unexpired room cleanup/undo.
+//
+// NOTE: Because the user explicitly requested zero-login access (no Google Sign-In / no accounts),
+// rules cannot bind operations to request.auth.uid. Strict schema validation, category allow-list,
+// field immutability, size/quota bounds, atomic create-only hashes, 2-hour TTL expiry, blocking reuse
+// of unexpired closed codes, and immediate deletion of notes/hashes/players upon room close provide
+// prototype-grade safety.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidCode(code) {
+      return code is string && code.matches('^[0-9]{4}$');
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isValidHash(h) {
+      return h is string && h.matches('^[a-f0-9]{64}$');
+    }
+
+    function isRoomUnexpired(roomData) {
+      return roomData.expiresAt is timestamp && roomData.expiresAt > request.time;
+    }
+
+    function isRoomOpenAndActive(code) {
+      return exists(/databases/$(database)/documents/rooms/$(code))
+        && get(/databases/$(database)/documents/rooms/$(code)).data.status == 'open'
+        && isRoomUnexpired(get(/databases/$(database)/documents/rooms/$(code)).data);
+    }
+
+    function isRoomPresentAndUnexpired(code) {
+      return exists(/databases/$(database)/documents/rooms/$(code))
+        && isRoomUnexpired(get(/databases/$(database)/documents/rooms/$(code)).data);
+    }
+
+    function isValidExpiry(exp) {
+      return exp is timestamp
+        && exp > request.time
+        && exp <= request.time + duration.value(2, 'h') + duration.value(10, 'm');
+    }
+
+    function isValidCategoryList(ids) {
+      return ids is list
+        && ids.size() >= 1
+        && ids.size() <= 5
+        && ids.hasOnly(['israel', 'places_media', 'daily_actions', 'sports_animals', 'hard_slang']);
+    }
+
+    function isValidRoom(data, code) {
+      return hasRequiredFields(['code', 'status', 'salt', 'notesPerPlayer', 'selectedCategoryIds', 'totalNotes', 'createdAt', 'expiresAt'])
+        && hasOnlyAllowedFields(['code', 'status', 'salt', 'notesPerPlayer', 'selectedCategoryIds', 'totalNotes', 'createdAt', 'expiresAt'])
+        && data.code == code
+        && isValidCode(data.code)
+        && data.status in ['open', 'closed']
+        && data.salt is string && data.salt.size() >= 16 && data.salt.size() <= 64 && data.salt.matches('^[a-f0-9]+$')
+        && data.notesPerPlayer is int && data.notesPerPlayer >= 1 && data.notesPerPlayer <= 10
+        && isValidCategoryList(data.selectedCategoryIds)
+        && data.totalNotes is int && data.totalNotes >= 0 && data.totalNotes <= 300
+        && data.createdAt is timestamp
+        && data.expiresAt is timestamp;
+    }
+
+    function isValidPlayer(data, playerId, roomData) {
+      return hasRequiredFields(['id', 'name', 'isHost', 'noteCount', 'done', 'joinedAt', 'expiresAt'])
+        && hasOnlyAllowedFields(['id', 'name', 'isHost', 'noteCount', 'done', 'joinedAt', 'expiresAt'])
+        && data.id == playerId
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 24
+        && data.isHost is bool
+        && data.noteCount is int && data.noteCount >= 0 && data.noteCount <= roomData.notesPerPlayer
+        && data.done is bool
+        && data.joinedAt is timestamp
+        && data.expiresAt is timestamp;
+    }
+
+    function isValidHashDoc(data) {
+      return hasRequiredFields(['authorId', 'expiresAt'])
+        && hasOnlyAllowedFields(['authorId', 'expiresAt'])
+        && isValidId(data.authorId)
+        && data.expiresAt is timestamp;
+    }
+
+    function isValidNote(data, noteId) {
+      return hasRequiredFields(['id', 'text', 'authorId', 'source', 'hash', 'createdAt', 'expiresAt'])
+        && hasOnlyAllowedFields(['id', 'text', 'authorId', 'source', 'hash', 'createdAt', 'expiresAt'])
+        && data.id == noteId
+        && isValidId(data.id)
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 48
+        && isValidId(data.authorId)
+        && data.source in ['player', 'bank']
+        && isValidHash(data.hash)
+        && data.createdAt is timestamp
+        && data.expiresAt is timestamp;
+    }
+
+    match /rooms/{code} {
+      // Exact 4-digit lookup only — forbid listing/enumerating active rooms
+      allow get: if isValidCode(code);
+      allow list: if false;
+
+      allow create: if isValidRoom(request.resource.data, code)
+        && request.resource.data.status == 'open'
+        && request.resource.data.totalNotes == 0
+        && isValidExpiry(request.resource.data.expiresAt);
+
+      // Update active open room, or allow reusing ONLY a truly expired room code
+      allow update: if isValidRoom(request.resource.data, code)
+        && (
+          (
+            isRoomUnexpired(resource.data)
+            && resource.data.status == 'open'
+            && areImmutableFieldsUnchanged(['code', 'salt', 'notesPerPlayer', 'selectedCategoryIds', 'createdAt', 'expiresAt'])
+            && (
+              (
+                request.resource.data.status == 'closed'
+                && request.resource.data.totalNotes == resource.data.totalNotes
+              )
+              || (
+                request.resource.data.status == 'open'
+                && request.resource.data.totalNotes >= 0
+                && (
+                  request.resource.data.totalNotes == resource.data.totalNotes + 1
+                  || request.resource.data.totalNotes == resource.data.totalNotes - 1
+                )
+              )
+            )
+          )
+          || (
+            !isRoomUnexpired(resource.data)
+            && request.resource.data.status == 'open'
+            && request.resource.data.totalNotes == 0
+            && isValidExpiry(request.resource.data.expiresAt)
+          )
+        );
+
+      allow delete: if false;
+
+      match /players/{playerId} {
+        allow get, list: if isValidCode(code) && isRoomPresentAndUnexpired(code);
+
+        allow create: if isValidCode(code)
+          && existsAfter(/databases/$(database)/documents/rooms/$(code))
+          && getAfter(/databases/$(database)/documents/rooms/$(code)).data.status == 'open'
+          && isRoomUnexpired(getAfter(/databases/$(database)/documents/rooms/$(code)).data)
+          && isValidPlayer(request.resource.data, playerId, getAfter(/databases/$(database)/documents/rooms/$(code)).data)
+          && request.resource.data.noteCount == 0
+          && request.resource.data.done == false
+          && request.resource.data.expiresAt == getAfter(/databases/$(database)/documents/rooms/$(code)).data.expiresAt;
+
+        allow update: if isValidCode(code)
+          && isRoomOpenAndActive(code)
+          && isValidPlayer(request.resource.data, playerId, get(/databases/$(database)/documents/rooms/$(code)).data)
+          && areImmutableFieldsUnchanged(['id', 'isHost', 'joinedAt', 'expiresAt'])
+          && request.resource.data.noteCount >= 0
+          && (
+            request.resource.data.noteCount == resource.data.noteCount
+            || request.resource.data.noteCount == resource.data.noteCount + 1
+            || request.resource.data.noteCount == resource.data.noteCount - 1
+          );
+
+        allow delete: if isValidCode(code) && isRoomPresentAndUnexpired(code);
+      }
+
+      match /hashes/{hashId} {
+        // Exact salted SHA-256 existence check only — never allow listing hashes
+        allow get: if isValidCode(code) && isValidHash(hashId) && isRoomOpenAndActive(code);
+        allow list: if false;
+
+        // Atomic create-only guarantees silent race-free duplicate rejection
+        allow create: if isValidCode(code)
+          && isValidHash(hashId)
+          && isRoomOpenAndActive(code)
+          && isValidHashDoc(request.resource.data)
+          && request.resource.data.expiresAt == get(/databases/$(database)/documents/rooms/$(code)).data.expiresAt;
+
+        allow update: if false;
+        allow delete: if isValidCode(code) && isValidHash(hashId) && isRoomPresentAndUnexpired(code);
+      }
+
+      match /notes/{noteId} {
+        // Both get (for deleteNoteFromRoom transaction) and list scoped to existing unexpired room
+        allow get, list: if isValidCode(code) && isRoomPresentAndUnexpired(code);
+
+        allow create: if isValidCode(code)
+          && isRoomOpenAndActive(code)
+          && isValidNote(request.resource.data, noteId)
+          && request.resource.data.expiresAt == get(/databases/$(database)/documents/rooms/$(code)).data.expiresAt
+          && existsAfter(/databases/$(database)/documents/rooms/$(code)/hashes/$(request.resource.data.hash))
+          && getAfter(/databases/$(database)/documents/rooms/$(code)/hashes/$(request.resource.data.hash)).data.authorId == request.resource.data.authorId;
+
+        allow update: if false;
+        allow delete: if isValidCode(code) && isRoomPresentAndUnexpired(code);
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

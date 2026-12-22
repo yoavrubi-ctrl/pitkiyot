@@ -7,10 +7,12 @@ import {
   MAX_SKIPS_PER_TURN,
   ROUNDS,
   TURN_DURATION_MS,
+  addManualPlayerToTeam,
   addPlayerNote,
   addRandomNotesFromBank,
   addTeam,
   advanceTimerRound,
+  allAssignedTeamsValid,
   clearSavedState,
   commitTimerTurn,
   commitTurnReview,
@@ -19,7 +21,9 @@ import {
   endTurnManually,
   fillCurrentPlayerFromBank,
   formatClock,
+  getAllAssignedPlayers,
   getCurrentRound,
+  getCurrentSpeaker,
   getCurrentTeam,
   getNoteById,
   getTeamTotal,
@@ -27,15 +31,43 @@ import {
   initTimerMode,
   loadState,
   markCurrentNoteCorrect,
+  movePlayerToTeam,
   prepareFreshGame,
+  removeAssignedPlayer,
   removeTeam,
   resetTimerClock,
   saveState,
+  setTeamCountForAssign,
   setTimerRound,
+  shufflePlayersIntoTeams,
   skipCurrentNote,
   startTurn,
   toggleTurnEventStatus,
 } from './state.js';
+import {
+  addBankNotesToRoom,
+  clearRoomSession,
+  closeRoomAndPullNotes,
+  createRoom,
+  deleteNoteFromRoom,
+  fetchMyRoomNotes,
+  joinRoom,
+  loadRoomSession,
+  mapRoomError,
+  removePlayerFromRoom,
+  saveRoomSession,
+  setPlayerDone,
+  submitNoteToRoom,
+  subscribePlayers,
+  subscribeRoom,
+} from './utils/roomSync.js';
+import {
+  renderRoomGuestEntry,
+  renderRoomHostLobby,
+  renderRoomJoin,
+  renderRoomSetup,
+  renderTeamAssign,
+} from './views/roomViews.js';
 import {
   playBuzzer,
   playCorrect,
@@ -58,6 +90,116 @@ let lastRenderedSecond = null;
 let lastTickSecond = null;
 let actionLockUntil = 0;
 let toastTimer = null;
+
+// מצב חדר משותף בזמן אמת (לא נשמר ב-state הראשי של המשחק המקומי)
+let roomUnsub = null;
+let playersUnsub = null;
+let roomLoading = false;
+let roomError = '';
+let joinDraft = { code: '', name: '' };
+let assignDraftName = '';
+let assignError = '';
+let roomCtx = {
+  role: null, // 'host' | 'guest'
+  code: '',
+  salt: '',
+  status: 'open',
+  expired: false,
+  expiresAtMs: 0,
+  notesPerPlayer: 4,
+  selectedCategoryIds: [],
+  totalNotes: 0,
+  hostPlayerId: '',
+  playerId: '',
+  playerName: '',
+  done: false,
+  players: [],
+  myNotes: [],
+  draftNote: '',
+};
+
+function stopRoomListeners() {
+  if (roomUnsub) {
+    roomUnsub();
+    roomUnsub = null;
+  }
+  if (playersUnsub) {
+    playersUnsub();
+    playersUnsub = null;
+  }
+}
+
+function attachHostListeners(code) {
+  stopRoomListeners();
+  roomUnsub = subscribeRoom(
+    code,
+    (room) => {
+      if (!room) return;
+      roomCtx.status = room.status;
+      roomCtx.expired = room.expired;
+      roomCtx.totalNotes = room.totalNotes;
+      roomCtx.notesPerPlayer = room.notesPerPlayer;
+      roomCtx.selectedCategoryIds = room.selectedCategoryIds;
+      roomCtx.expiresAtMs = room.expiresAtMs;
+      if (state.screen === 'room_host_lobby') render();
+    },
+    () => {
+      roomError = 'אבד החיבור לחדר — נסו לרענן.';
+      if (state.screen === 'room_host_lobby') render();
+    }
+  );
+  playersUnsub = subscribePlayers(
+    code,
+    (players) => {
+      roomCtx.players = players;
+      if (state.screen === 'room_host_lobby') render();
+    },
+    () => {}
+  );
+}
+
+function attachGuestListeners(code) {
+  stopRoomListeners();
+  roomUnsub = subscribeRoom(
+    code,
+    (room) => {
+      if (!room) {
+        roomCtx.expired = true;
+        if (state.screen === 'room_guest_entry') render();
+        return;
+      }
+      roomCtx.status = room.status;
+      roomCtx.expired = room.expired;
+      roomCtx.notesPerPlayer = room.notesPerPlayer;
+      roomCtx.selectedCategoryIds = room.selectedCategoryIds;
+      roomCtx.expiresAtMs = room.expiresAtMs;
+      if (room.status === 'closed') {
+        clearRoomSession();
+      }
+      if (state.screen === 'room_guest_entry') render();
+    },
+    () => {
+      roomError = 'תקלת חיבור זמנית.';
+      if (state.screen === 'room_guest_entry') render();
+    }
+  );
+}
+
+function persistRoomSessionNow() {
+  if (!roomCtx.code || !roomCtx.role) return;
+  saveRoomSession({
+    role: roomCtx.role,
+    code: roomCtx.code,
+    salt: roomCtx.salt,
+    notesPerPlayer: roomCtx.notesPerPlayer,
+    selectedCategoryIds: roomCtx.selectedCategoryIds,
+    expiresAtMs: roomCtx.expiresAtMs,
+    hostPlayerId: roomCtx.hostPlayerId,
+    playerId: roomCtx.playerId,
+    playerName: roomCtx.playerName,
+    done: roomCtx.done,
+  });
+}
 
 // רישום Service Worker לאופליין (מתעלם בשקט בסביבות ללא תמיכה)
 if ('serviceWorker' in navigator) {
@@ -341,7 +483,11 @@ function muteButtonHtml() {
 }
 
 function getAccent() {
-  if (['home', 'setup', 'note_entry', 'bowl_ready'].includes(state.screen)) {
+  if (
+    ['home', 'setup', 'note_entry', 'bowl_ready', 'room_setup', 'room_host_lobby', 'room_join', 'room_guest_entry', 'team_assign'].includes(
+      state.screen
+    )
+  ) {
     return 'blue';
   }
   return getCurrentRound(state).accent;
@@ -352,7 +498,11 @@ function getAccent() {
    ========================================================================== */
 
 function renderHome() {
-  const canResumeDigital = Boolean(state.ui.resumeScreen && state.notes.length > 0 && state.setup.appMode === 'digital');
+  const canResumeDigital = Boolean(
+    state.ui.resumeScreen &&
+      state.notes.length > 0 &&
+      (state.setup.appMode === 'digital' || state.setup.appMode === 'room')
+  );
   const canResumeTimer = Boolean(state.ui.resumeScreen === 'timer_mode' && state.setup.appMode === 'timer');
   const resumable = canResumeDigital || canResumeTimer;
   const currentRound = getCurrentRound(state);
@@ -377,10 +527,18 @@ function renderHome() {
         </div>
 
         <div class="mode-choice-list" aria-label="בחירת מצב משחק">
-          <button id="btn-choose-digital" class="mode-choice-card is-primary" data-action="choose-app-mode" data-app-mode="digital">
+          <button id="btn-choose-room" class="mode-choice-card is-primary" data-action="go-room-setup">
             <div class="mode-choice-text">
-              <span class="mode-choice-title">פתקיות דיגיטליות</span>
-              <span class="mode-choice-desc">הזנת פתקיות או מאגר עברית מובנה, הגרלה, דילוג והסתרה בהפסקה</span>
+              <span class="mode-choice-title">חדר משותף (קוד 4 ספרות)</span>
+              <span class="mode-choice-desc">כל אחד מזין פתקיות מהטלפון שלו, ובסוף משחקים מטלפון אחד</span>
+            </div>
+            <span class="mode-choice-arrow" aria-hidden="true">${ICONS.skip}</span>
+          </button>
+
+          <button id="btn-choose-digital" class="mode-choice-card" data-action="choose-app-mode" data-app-mode="digital">
+            <div class="mode-choice-text">
+              <span class="mode-choice-title">פתקיות דיגיטליות (טלפון אחד)</span>
+              <span class="mode-choice-desc">הזנה בסבב על אותו מכשיר או משחק מהיר מהמאגר</span>
             </div>
             <span class="mode-choice-arrow" aria-hidden="true">${ICONS.skip}</span>
           </button>
@@ -392,6 +550,10 @@ function renderHome() {
             </div>
             <span class="mode-choice-arrow" aria-hidden="true">${ICONS.skip}</span>
           </button>
+        </div>
+
+        <div class="join-link-bar">
+          <button id="btn-home-join" class="text-link-btn" data-action="go-room-join">יש לי קוד חדר ← הצטרפות</button>
         </div>
 
         <div class="home-rounds" aria-label="שלבי המשחק">
@@ -785,6 +947,7 @@ function renderBowlReady() {
 function renderTurnReady() {
   const round = getCurrentRound(state);
   const team = getCurrentTeam(state);
+  const speaker = getCurrentSpeaker(state);
   const g = state.game;
   const secs = Math.max(1, Math.ceil(g.remainingMs / 1000));
 
@@ -806,13 +969,19 @@ function renderTurnReady() {
           g.isCarryover
             ? `
               <div class="carryover-banner">
-                ממשיכים את התור של ${esc(team.name)} בסיבוב ${round.number} עם ${secs} השניות שנשארו!
+                ממשיכים את התור של ${esc(team.name)}${speaker ? ` (${esc(speaker.name)})` : ''} בסיבוב ${round.number} עם ${secs} השניות שנשארו!
               </div>
             `
             : `<span class="eyebrow">העבירו את הטלפון אל</span>`
         }
 
         <h1 class="turn-team-name">${esc(team.name)}</h1>
+
+        ${
+          speaker
+            ? `<div class="speaker-pill">המסביר/ה בתור הזה: <strong>${esc(speaker.name)}</strong></div>`
+            : ''
+        }
 
         <div class="turn-rule-box">
           <p>${esc(round.rule)}</p>
@@ -853,6 +1022,7 @@ function renderTurnReady() {
 function renderPlaying() {
   const round = getCurrentRound(state);
   const team = getCurrentTeam(state);
+  const speaker = getCurrentSpeaker(state);
   const g = state.game;
   const note = getNoteById(state, g.currentNoteId);
   const secs = Math.ceil(g.remainingMs / 1000);
@@ -866,7 +1036,7 @@ function renderPlaying() {
       <header class="top-bar">
         <span class="round-badge">
           <span class="round-dot" aria-hidden="true"></span>
-          ${esc(round.name)} · ${esc(team.name)}
+          ${esc(round.name)} · ${esc(team.name)}${speaker ? ` · ${esc(speaker.name)}` : ''}
         </span>
         <div class="top-bar-group">
           ${muteButtonHtml()}
@@ -1364,6 +1534,57 @@ function render() {
     case 'setup':
       appEl.innerHTML = renderSetup();
       break;
+    case 'room_setup':
+      appEl.innerHTML = renderRoomSetup({
+        setup: state.setup,
+        loading: roomLoading,
+        error: roomError,
+        muteHtml: muteButtonHtml(),
+        icons: ICONS,
+        esc,
+      });
+      break;
+    case 'room_host_lobby':
+      appEl.innerHTML = renderRoomHostLobby({
+        roomCtx,
+        setup: state.setup,
+        loading: roomLoading,
+        error: roomError,
+        muteHtml: muteButtonHtml(),
+        icons: ICONS,
+        esc,
+      });
+      break;
+    case 'room_join':
+      appEl.innerHTML = renderRoomJoin({
+        joinDraft,
+        loading: roomLoading,
+        error: roomError,
+        muteHtml: muteButtonHtml(),
+        icons: ICONS,
+        esc,
+      });
+      break;
+    case 'room_guest_entry':
+      appEl.innerHTML = renderRoomGuestEntry({
+        roomCtx,
+        loading: roomLoading,
+        error: roomError,
+        muteHtml: muteButtonHtml(),
+        icons: ICONS,
+        esc,
+      });
+      break;
+    case 'team_assign':
+      appEl.innerHTML = renderTeamAssign({
+        state,
+        assignDraftName,
+        assignError,
+        muteHtml: muteButtonHtml(),
+        icons: ICONS,
+        esc,
+      });
+      break;
     case 'timer_mode':
       appEl.innerHTML = renderTimerMode();
       break;
@@ -1409,7 +1630,7 @@ function render() {
    טיפול באירועים (Delegation)
    ========================================================================== */
 
-appEl.addEventListener('click', (event) => {
+appEl.addEventListener('click', async (event) => {
   const target = event.target.closest('[data-action]');
   if (!target || target.disabled) return;
 
@@ -1430,11 +1651,13 @@ appEl.addEventListener('click', (event) => {
         stopTimerLoop();
         releaseWakeLock();
       }
+      stopRoomListeners();
+      roomError = '';
       if (state.screen === 'timer_mode' && hasSavedGame(state)) {
         state.ui.resumeScreen = 'timer_mode';
       } else if (
         state.notes.length > 0 &&
-        ['note_entry', 'bowl_ready', 'turn_ready', 'playing', 'paused', 'turn_review', 'round_end'].includes(state.screen)
+        ['note_entry', 'bowl_ready', 'turn_ready', 'playing', 'paused', 'turn_review', 'round_end', 'team_assign'].includes(state.screen)
       ) {
         state.ui.resumeScreen = state.screen === 'playing' ? 'paused' : state.screen;
       }
@@ -1508,6 +1731,8 @@ appEl.addEventListener('click', (event) => {
         state.setup.playerCount = Math.max(2, Math.min(12, state.setup.playerCount + delta));
       } else if (field === 'notesPerPlayer') {
         state.setup.notesPerPlayer = Math.max(1, Math.min(10, state.setup.notesPerPlayer + delta));
+      } else if (field === 'roomNotesPerPlayer') {
+        state.setup.roomNotesPerPlayer = Math.max(1, Math.min(10, (state.setup.roomNotesPerPlayer || 4) + delta));
       } else if (field === 'quickWordCount') {
         state.setup.quickWordCount = Math.max(8, Math.min(60, state.setup.quickWordCount + delta));
       }
@@ -1829,17 +2054,310 @@ appEl.addEventListener('click', (event) => {
       const prevMode = state.setup.appMode;
       stopTimerLoop();
       releaseWakeLock();
+      stopRoomListeners();
+      clearRoomSession();
       clearSavedState();
       state = createDefaultState();
       state.setup.appMode = prevMode;
-      state.screen = 'setup';
+      state.screen = prevMode === 'room' ? 'room_setup' : 'setup';
       persist();
       render();
       break;
     }
 
+    case 'go-room-setup':
+      stopTimerLoop();
+      releaseWakeLock();
+      stopRoomListeners();
+      state.setup.appMode = 'room';
+      roomError = '';
+      state.screen = 'room_setup';
+      persist();
+      render();
+      break;
+
+    case 'go-room-join':
+      stopTimerLoop();
+      releaseWakeLock();
+      stopRoomListeners();
+      roomError = '';
+      state.screen = 'room_join';
+      render();
+      break;
+
+    case 'room-create': {
+      roomLoading = true;
+      roomError = '';
+      render();
+      try {
+        const created = await createRoom({
+          notesPerPlayer: state.setup.roomNotesPerPlayer || 4,
+          selectedCategoryIds: state.setup.selectedCategoryIds,
+          hostName: state.setup.hostName || 'מארח',
+        });
+        roomCtx = {
+          role: 'host',
+          code: created.code,
+          salt: created.salt,
+          status: 'open',
+          expired: false,
+          expiresAtMs: created.expiresAtMs,
+          notesPerPlayer: created.notesPerPlayer,
+          selectedCategoryIds: created.selectedCategoryIds,
+          totalNotes: 0,
+          hostPlayerId: created.hostPlayerId,
+          playerId: created.hostPlayerId,
+          playerName: state.setup.hostName || 'מארח',
+          done: false,
+          players: [],
+          myNotes: [],
+          draftNote: '',
+        };
+        persistRoomSessionNow();
+        attachHostListeners(created.code);
+        state.screen = 'room_host_lobby';
+      } catch (err) {
+        roomError = mapRoomError(err);
+      } finally {
+        roomLoading = false;
+        render();
+      }
+      break;
+    }
+
+    case 'room-copy-link': {
+      const url = new URL(window.location.href);
+      url.search = '';
+      url.hash = '';
+      url.searchParams.set('room', roomCtx.code);
+      try {
+        await navigator.clipboard.writeText(url.toString());
+        showToast('הקישור הועתק! שלחו לחברים');
+      } catch {
+        showToast(`קוד חדר: ${roomCtx.code}`);
+      }
+      break;
+    }
+
+    case 'room-leave-confirm':
+      stopRoomListeners();
+      clearRoomSession();
+      roomError = '';
+      state.screen = 'home';
+      persist();
+      render();
+      break;
+
+    case 'room-guest-exit':
+      stopRoomListeners();
+      clearRoomSession();
+      roomError = '';
+      roomCtx.code = '';
+      roomCtx.myNotes = [];
+      state.screen = 'home';
+      render();
+      break;
+
+    case 'room-fill-mine': {
+      const needed = Math.max(0, roomCtx.notesPerPlayer - roomCtx.myNotes.length);
+      if (needed === 0) break;
+      roomLoading = true;
+      roomError = '';
+      render();
+      try {
+        const added = await addBankNotesToRoom({
+          code: roomCtx.code,
+          salt: roomCtx.salt,
+          expiresAtMs: roomCtx.expiresAtMs,
+          authorId: roomCtx.playerId,
+          categoryIds: roomCtx.selectedCategoryIds,
+          count: needed,
+          enforceQuota: true,
+          existingTexts: roomCtx.myNotes.map((n) => n.text),
+        });
+        roomCtx.myNotes = [...roomCtx.myNotes, ...added];
+        roomCtx.draftNote = '';
+        if (added.length > 0) {
+          showToast(`נוספו ${added.length} פתקיות מהמאגר`);
+        } else {
+          roomError = 'לא הצלחנו להוסיף פתקיות נוספות מהמאגר.';
+        }
+      } catch (err) {
+        roomError = mapRoomError(err);
+      } finally {
+        roomLoading = false;
+        render();
+      }
+      break;
+    }
+
+    case 'room-add-bank': {
+      const count = Number(target.dataset.count || 4);
+      roomLoading = true;
+      roomError = '';
+      render();
+      try {
+        const added = await addBankNotesToRoom({
+          code: roomCtx.code,
+          salt: roomCtx.salt,
+          expiresAtMs: roomCtx.expiresAtMs,
+          authorId: createBankAuthorId(),
+          categoryIds: roomCtx.selectedCategoryIds,
+          count,
+          enforceQuota: false,
+          existingTexts: roomCtx.myNotes.map((n) => n.text),
+        });
+        if (added.length > 0) {
+          showToast(`נוספו ${added.length} פתקיות לקערה`);
+        } else {
+          showToast('לא נותרו פתקיות חדשות בקטגוריות שנבחרו');
+        }
+      } catch (err) {
+        roomError = mapRoomError(err);
+      } finally {
+        roomLoading = false;
+        render();
+      }
+      break;
+    }
+
+    case 'room-delete-note': {
+      const noteId = target.dataset.noteId;
+      const hash = target.dataset.hash;
+      roomLoading = true;
+      roomError = '';
+      render();
+      try {
+        const res = await deleteNoteFromRoom({
+          code: roomCtx.code,
+          authorId: roomCtx.playerId,
+          noteId,
+          hash,
+        });
+        if (res.ok) {
+          roomCtx.myNotes = roomCtx.myNotes.filter((n) => n.id !== noteId);
+        } else {
+          roomError = res.error;
+        }
+      } finally {
+        roomLoading = false;
+        render();
+      }
+      break;
+    }
+
+    case 'room-remove-player': {
+      const pid = target.dataset.playerId;
+      if (!pid || pid === roomCtx.hostPlayerId) break;
+      try {
+        await removePlayerFromRoom({ code: roomCtx.code, playerId: pid });
+        showToast('השחקן הוסר מהלובי');
+      } catch (err) {
+        roomError = mapRoomError(err);
+        render();
+      }
+      break;
+    }
+
+    case 'room-guest-toggle-done': {
+      const doneVal = target.dataset.done === 'true';
+      roomLoading = true;
+      roomError = '';
+      render();
+      try {
+        await setPlayerDone({ code: roomCtx.code, playerId: roomCtx.playerId, done: doneVal });
+        roomCtx.done = doneVal;
+        persistRoomSessionNow();
+      } catch (err) {
+        roomError = mapRoomError(err);
+      } finally {
+        roomLoading = false;
+        render();
+      }
+      break;
+    }
+
+    case 'room-close-and-assign': {
+      roomLoading = true;
+      roomError = '';
+      render();
+      try {
+        const pulled = await closeRoomAndPullNotes(roomCtx.code);
+        stopRoomListeners();
+        clearRoomSession();
+        if (pulled.notes.length === 0) {
+          roomError = 'אין פתקיות בקערה עדיין — הוסיפו לפחות פתקית אחת.';
+          break;
+        }
+        state.setup.appMode = 'room';
+        state.notes = pulled.notes;
+        prepareFreshGame(state, true);
+        const playersForTeams = pulled.players.map((p) => ({ id: p.id, name: p.name }));
+        shufflePlayersIntoTeams(state, playersForTeams, 2);
+        assignDraftName = '';
+        assignError = '';
+        state.screen = 'team_assign';
+        persist();
+      } catch (err) {
+        roomError = mapRoomError(err);
+      } finally {
+        roomLoading = false;
+        render();
+      }
+      break;
+    }
+
+    case 'assign-team-count': {
+      const delta = Number(target.dataset.delta || 0);
+      setTeamCountForAssign(state, state.teams.length + delta);
+      persist();
+      render();
+      break;
+    }
+
+    case 'assign-shuffle': {
+      const players = getAllAssignedPlayers(state);
+      shufflePlayersIntoTeams(state, players, state.teams.length);
+      showToast('הקבוצות עורבבו מחדש');
+      persist();
+      render();
+      break;
+    }
+
+    case 'assign-remove-player':
+      removeAssignedPlayer(state, target.dataset.playerId);
+      persist();
+      render();
+      break;
+
+    case 'assign-start-game':
+      if (!allAssignedTeamsValid(state)) {
+        assignError = 'ודאו שבכל קבוצה יש לפחות שחקן אחד.';
+        render();
+        break;
+      }
+      prepareFreshGame(state, true);
+      state.screen = 'turn_ready';
+      persist();
+      render();
+      break;
+
     default:
       break;
+  }
+});
+
+function createBankAuthorId() {
+  return `bank_pool_${roomCtx.code}`;
+}
+
+appEl.addEventListener('change', (event) => {
+  const moveSelect = event.target.closest('[data-move-player]');
+  if (moveSelect) {
+    movePlayerToTeam(state, moveSelect.dataset.movePlayer, moveSelect.value);
+    assignError = '';
+    persist();
+    render();
   }
 });
 
@@ -1855,6 +2373,40 @@ appEl.addEventListener('input', (event) => {
     return;
   }
 
+  const roomField = event.target.closest('[data-room-input]');
+  if (roomField && roomField.dataset.roomInput === 'hostName') {
+    state.setup.hostName = roomField.value;
+    persist();
+    return;
+  }
+
+  if (event.target.id === 'join-code-input') {
+    joinDraft.code = event.target.value.replace(/\D/g, '').slice(0, 4);
+    event.target.value = joinDraft.code;
+    return;
+  }
+
+  if (event.target.id === 'join-name-input') {
+    joinDraft.name = event.target.value;
+    return;
+  }
+
+  if (event.target.id === 'room-note-input') {
+    roomCtx.draftNote = event.target.value;
+    if (roomError) {
+      roomError = '';
+      const errEl = appEl.querySelector('.form-error');
+      if (errEl) errEl.remove();
+    }
+    return;
+  }
+
+  if (event.target.id === 'assign-player-input') {
+    assignDraftName = event.target.value;
+    if (assignError) assignError = '';
+    return;
+  }
+
   if (event.target.id === 'note-input') {
     state.entry.draftNote = event.target.value;
     if (state.entry.error) {
@@ -1865,7 +2417,102 @@ appEl.addEventListener('input', (event) => {
   }
 });
 
-appEl.addEventListener('submit', (event) => {
+appEl.addEventListener('submit', async (event) => {
+  if (event.target.id === 'room-join-form') {
+    event.preventDefault();
+    unlockAudio();
+    roomLoading = true;
+    roomError = '';
+    render();
+    try {
+      const prev = loadRoomSession();
+      const reuseId = prev?.role === 'guest' && prev?.code === joinDraft.code ? prev.playerId : null;
+      const joined = await joinRoom({
+        code: joinDraft.code,
+        playerName: joinDraft.name,
+        existingPlayerId: reuseId,
+      });
+      roomCtx = {
+        role: 'guest',
+        code: joined.room.code,
+        salt: joined.room.salt,
+        status: joined.room.status,
+        expired: false,
+        expiresAtMs: joined.room.expiresAtMs,
+        notesPerPlayer: joined.room.notesPerPlayer,
+        selectedCategoryIds: joined.room.selectedCategoryIds,
+        totalNotes: joined.room.totalNotes,
+        hostPlayerId: '',
+        playerId: joined.playerId,
+        playerName: joined.playerName,
+        done: joined.done,
+        players: [],
+        myNotes: joined.myNotes,
+        draftNote: '',
+      };
+      persistRoomSessionNow();
+      attachGuestListeners(roomCtx.code);
+      state.screen = 'room_guest_entry';
+      // מנקים פרמטר ?room= מהכתובת כדי לא להיתקע בלולאה
+      if (window.history?.replaceState) {
+        const clean = new URL(window.location.href);
+        clean.searchParams.delete('room');
+        window.history.replaceState({}, '', clean.toString());
+      }
+    } catch (err) {
+      roomError = err?.code ? mapRoomError(err) : err?.message || mapRoomError(err);
+    } finally {
+      roomLoading = false;
+      render();
+    }
+    return;
+  }
+
+  if (event.target.id === 'room-note-form') {
+    event.preventDefault();
+    unlockAudio();
+    if (roomLoading) return;
+    roomLoading = true;
+    roomError = '';
+    const text = roomCtx.draftNote;
+    render();
+    try {
+      const res = await submitNoteToRoom({
+        code: roomCtx.code,
+        salt: roomCtx.salt,
+        expiresAtMs: roomCtx.expiresAtMs,
+        authorId: roomCtx.playerId,
+        text,
+        source: 'player',
+        enforceQuota: true,
+      });
+      if (!res.ok) {
+        roomError = res.error;
+      } else {
+        roomCtx.myNotes = [...roomCtx.myNotes, res.note];
+        roomCtx.draftNote = '';
+      }
+    } finally {
+      roomLoading = false;
+      render();
+    }
+    return;
+  }
+
+  if (event.target.id === 'assign-add-player-form') {
+    event.preventDefault();
+    const ok = addManualPlayerToTeam(state, state.teams[state.teams.length - 1]?.id, assignDraftName);
+    if (!ok) {
+      assignError = 'כתבו שם שחקן לפני ההוספה.';
+    } else {
+      assignDraftName = '';
+      assignError = '';
+      persist();
+    }
+    render();
+    return;
+  }
+
   if (event.target.id !== 'note-entry-form') return;
   event.preventDefault();
   unlockAudio();
@@ -1886,7 +2533,7 @@ appEl.addEventListener('submit', (event) => {
 // קיצורי מקלדת נוחים לשימוש במחשב (בלי להפריע בזמן הקלדה בשדות טקסט)
 window.addEventListener('keydown', (event) => {
   const tag = document.activeElement?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
   if (state.screen === 'playing') {
     if (event.code === 'Space' || event.code === 'Enter') {
@@ -1929,5 +2576,69 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-// רישום שמירת נתוני משחק מידית בטעינה
-render();
+// אתחול חכם: קישור הצטרפות (?room=XXXX) או שחזור סשן חדר פעיל
+async function bootstrapApp() {
+  const params = new URLSearchParams(window.location.search);
+  const urlRoom = params.get('room');
+  if (urlRoom && /^\d{4}$/.test(urlRoom.trim())) {
+    joinDraft.code = urlRoom.trim();
+    const saved = loadRoomSession();
+    if (saved?.playerName) joinDraft.name = saved.playerName;
+    state.screen = 'room_join';
+    render();
+    return;
+  }
+
+  const savedSession = loadRoomSession();
+  if (savedSession && savedSession.code) {
+    roomCtx = {
+      ...roomCtx,
+      role: savedSession.role,
+      code: savedSession.code,
+      salt: savedSession.salt,
+      notesPerPlayer: savedSession.notesPerPlayer || 4,
+      selectedCategoryIds: savedSession.selectedCategoryIds || state.setup.selectedCategoryIds,
+      expiresAtMs: savedSession.expiresAtMs || 0,
+      hostPlayerId: savedSession.hostPlayerId || '',
+      playerId: savedSession.playerId || '',
+      playerName: savedSession.playerName || '',
+      done: Boolean(savedSession.done),
+      status: 'open',
+      expired: false,
+      myNotes: [],
+      draftNote: '',
+    };
+
+    if (savedSession.role === 'host' && state.screen === 'room_host_lobby') {
+      attachHostListeners(savedSession.code);
+      render();
+      try {
+        roomCtx.myNotes = await fetchMyRoomNotes(savedSession.code, savedSession.playerId);
+        render();
+      } catch {
+        // ממשיכים בשקט
+      }
+      return;
+    }
+
+    if (savedSession.role === 'guest' && state.screen === 'room_guest_entry') {
+      attachGuestListeners(savedSession.code);
+      render();
+      try {
+        roomCtx.myNotes = await fetchMyRoomNotes(savedSession.code, savedSession.playerId);
+        render();
+      } catch {
+        // ממשיכים בשקט
+      }
+      return;
+    }
+  }
+
+  // אם אין סשן חדר תואם למסך שנשמר — חוזרים לבית בצורה נקייה
+  if (['room_host_lobby', 'room_guest_entry'].includes(state.screen)) {
+    state.screen = 'home';
+  }
+  render();
+}
+
+bootstrapApp();

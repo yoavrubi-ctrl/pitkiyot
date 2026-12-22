@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "xerotic-computing-dtpdm",
+    "production": "xerotic-computing-dtpdm"
+  }
+}

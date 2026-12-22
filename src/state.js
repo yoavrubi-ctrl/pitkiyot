@@ -44,21 +44,23 @@ function createId(prefix = 'id') {
 
 export function createInitialTeams() {
   return [
-    { id: createId('team'), name: DEFAULT_TEAM_NAMES[0], roundScores: [0, 0, 0] },
-    { id: createId('team'), name: DEFAULT_TEAM_NAMES[1], roundScores: [0, 0, 0] },
+    { id: createId('team'), name: DEFAULT_TEAM_NAMES[0], roundScores: [0, 0, 0], players: [], nextSpeakerIndex: 0 },
+    { id: createId('team'), name: DEFAULT_TEAM_NAMES[1], roundScores: [0, 0, 0], players: [], nextSpeakerIndex: 0 },
   ];
 }
 
 export function createDefaultState() {
   return {
     version: 1,
-    screen: 'home', // home | setup | note_entry | bowl_ready | turn_ready | playing | paused | turn_review | round_end | game_over
+    screen: 'home', // home | setup | room_setup | room_host_lobby | room_join | room_guest_entry | team_assign | note_entry | bowl_ready | turn_ready | playing | paused | turn_review | round_end | timer_mode | game_over
     muted: false,
     setup: {
-      appMode: 'digital', // digital | timer
+      appMode: 'digital', // digital | timer | room
       noteMode: 'custom', // custom | quick
       playerCount: 4,
       notesPerPlayer: 4,
+      roomNotesPerPlayer: 4,
+      hostName: 'מארח',
       quickWordCount: 20,
       selectedCategoryIds: WORD_CATEGORIES.map((c) => c.id),
     },
@@ -160,6 +162,12 @@ export function loadState() {
 
     if (!Array.isArray(merged.teams) || merged.teams.length < 2) {
       merged.teams = createInitialTeams();
+    } else {
+      merged.teams = merged.teams.map((t) => ({
+        ...t,
+        players: Array.isArray(t.players) ? t.players : [],
+        nextSpeakerIndex: Number.isInteger(t.nextSpeakerIndex) ? t.nextSpeakerIndex : 0,
+      }));
     }
 
     if (!Array.isArray(merged.setup.selectedCategoryIds) || merged.setup.selectedCategoryIds.length === 0) {
@@ -197,7 +205,7 @@ export function addTeam(state) {
     name = `קבוצה ${idx}`;
     idx += 1;
   }
-  state.teams.push({ id: createId('team'), name, roundScores: [0, 0, 0] });
+  state.teams.push({ id: createId('team'), name, roundScores: [0, 0, 0], players: [], nextSpeakerIndex: 0 });
 }
 
 export function removeTeam(state, teamId) {
@@ -276,6 +284,8 @@ export function prepareFreshGame(state, reuseNotes = false) {
     ...t,
     name: t.name.trim() || 'קבוצה',
     roundScores: [0, 0, 0],
+    players: Array.isArray(t.players) ? t.players : [],
+    nextSpeakerIndex: 0,
   }));
 
   if (!reuseNotes) {
@@ -505,12 +515,13 @@ export function commitTurnReview(state) {
     g.bowl = shuffleInPlace(state.notes.map((n) => n.id));
 
     if (g.carryoverPendingMs >= CARRYOVER_MIN_MS && g.turnEndedReason === 'bowl_empty') {
-      // שומרים את אותו תור ואת שארית הזמן לאותה קבוצה!
+      // שומרים את אותו תור, אותו מסביר ואת שארית הזמן לאותה קבוצה!
       g.isCarryover = true;
       g.remainingMs = g.carryoverPendingMs;
     } else {
       g.isCarryover = false;
       g.remainingMs = TURN_DURATION_MS;
+      advanceTeamSpeaker(team);
       g.teamIndex = (g.teamIndex + 1) % state.teams.length;
     }
 
@@ -519,12 +530,13 @@ export function commitTurnReview(state) {
     return 'round_end';
   }
 
-  // עדיין יש פתקיות בקערה — עוברים לקבוצה הבאה עם דקה מלאה
+  // עדיין יש פתקיות בקערה — עוברים לקבוצה הבאה (ולמסביר הבא) עם דקה מלאה
   g.isCarryover = false;
   g.carryoverPendingMs = 0;
   g.remainingMs = TURN_DURATION_MS;
   g.turnDurationMs = TURN_DURATION_MS;
   g.skipsUsed = 0;
+  advanceTeamSpeaker(team);
   g.teamIndex = (g.teamIndex + 1) % state.teams.length;
   state.screen = 'turn_ready';
   return 'turn_ready';
@@ -547,6 +559,8 @@ export function initTimerMode(state) {
     ...t,
     name: t.name.trim() || 'קבוצה',
     roundScores: [0, 0, 0],
+    players: Array.isArray(t.players) ? t.players : [],
+    nextSpeakerIndex: 0,
   }));
   state.game.roundIndex = 0;
   state.game.teamIndex = 0;
@@ -579,6 +593,7 @@ export function commitTimerTurn(state, advanceTeam = true) {
   resetTimerClock(state);
 
   if (advanceTeam) {
+    advanceTeamSpeaker(team);
     state.game.teamIndex = (state.game.teamIndex + 1) % state.teams.length;
   }
 }
@@ -619,9 +634,151 @@ export function advanceTimerRound(state, preserveCarryover = true) {
     state.timerMode.remainingMs = TURN_DURATION_MS;
     state.timerMode.turnDurationMs = TURN_DURATION_MS;
     state.timerMode.isCarryover = false;
+    advanceTeamSpeaker(team);
     state.game.teamIndex = (state.game.teamIndex + 1) % state.teams.length;
   }
 
   return 'next_round';
 }
+
+/* ==========================================================================
+   חלוקה לקבוצות (כולל אי-זוגיות כמו 2 נגד 3) וסבב מסבירים עצמאי לכל קבוצה
+   ========================================================================== */
+
+export function getCurrentSpeaker(state) {
+  const team = getCurrentTeam(state);
+  const list = Array.isArray(team?.players) ? team.players : [];
+  if (list.length === 0) return null;
+  const idx = ((team.nextSpeakerIndex || 0) % list.length + list.length) % list.length;
+  return list[idx];
+}
+
+export function advanceTeamSpeaker(team) {
+  if (!team || !Array.isArray(team.players) || team.players.length === 0) return;
+  team.nextSpeakerIndex = ((team.nextSpeakerIndex || 0) + 1) % team.players.length;
+}
+
+export function shufflePlayersIntoTeams(state, playerList, teamCount = 2) {
+  const safeCount = Math.max(2, Math.min(6, Number(teamCount) || 2));
+  const cleanPlayers = (Array.isArray(playerList) ? playerList : [])
+    .map((p) =>
+      typeof p === 'string'
+        ? { id: createId('pl'), name: p.trim() }
+        : { id: p.id || createId('pl'), name: String(p.name || '').trim() }
+    )
+    .filter((p) => p.name.length > 0);
+
+  shuffleInPlace(cleanPlayers);
+
+  const nextTeams = [];
+  for (let i = 0; i < safeCount; i += 1) {
+    const existing = state.teams[i];
+    nextTeams.push({
+      id: existing?.id || createId('team'),
+      name: existing?.name?.trim() || DEFAULT_TEAM_NAMES[i] || `קבוצה ${i + 1}`,
+      roundScores: [0, 0, 0],
+      players: [],
+      nextSpeakerIndex: 0,
+    });
+  }
+
+  // חלוקה סבב-סבב: מטפלת מאוזן גם במספר אי-זוגי (לדוגמה 5 -> 3/2, 7 -> 4/3, 7 ל-3 -> 3/2/2)
+  cleanPlayers.forEach((player, idx) => {
+    nextTeams[idx % safeCount].players.push(player);
+  });
+
+  state.teams = nextTeams;
+  state.game.teamIndex = 0;
+}
+
+export function getAllAssignedPlayers(state) {
+  const list = [];
+  for (const team of state.teams) {
+    for (const p of team.players || []) {
+      list.push(p);
+    }
+  }
+  return list;
+}
+
+export function movePlayerToTeam(state, playerId, targetTeamId) {
+  let moved = null;
+  for (const team of state.teams) {
+    const idx = (team.players || []).findIndex((p) => p.id === playerId);
+    if (idx !== -1) {
+      if (team.id === targetTeamId) return;
+      [moved] = team.players.splice(idx, 1);
+      team.nextSpeakerIndex = 0;
+      break;
+    }
+  }
+  if (!moved) return;
+  const dest = state.teams.find((t) => t.id === targetTeamId);
+  if (dest) {
+    if (!Array.isArray(dest.players)) dest.players = [];
+    dest.players.push(moved);
+    dest.nextSpeakerIndex = 0;
+  }
+}
+
+export function setTeamCountForAssign(state, targetCount) {
+  const safeCount = Math.max(2, Math.min(6, Number(targetCount) || 2));
+  const current = state.teams.length;
+  if (safeCount === current) return;
+
+  if (safeCount > current) {
+    for (let i = current; i < safeCount; i += 1) {
+      state.teams.push({
+        id: createId('team'),
+        name: DEFAULT_TEAM_NAMES[i] || `קבוצה ${i + 1}`,
+        roundScores: [0, 0, 0],
+        players: [],
+        nextSpeakerIndex: 0,
+      });
+    }
+    return;
+  }
+
+  // מצמצמים קבוצות ומעבירים שחקנים מהקבוצות שנמחקות לקבוצות שנותרו
+  const kept = state.teams.slice(0, safeCount);
+  const removed = state.teams.slice(safeCount);
+  let cursor = 0;
+  for (const rTeam of removed) {
+    for (const p of rTeam.players || []) {
+      if (!Array.isArray(kept[cursor].players)) kept[cursor].players = [];
+      kept[cursor].players.push(p);
+      cursor = (cursor + 1) % kept.length;
+    }
+  }
+  state.teams = kept;
+  state.game.teamIndex = 0;
+}
+
+export function addManualPlayerToTeam(state, teamId, rawName) {
+  const name = String(rawName || '').trim().replace(/\s+/g, ' ').slice(0, 24);
+  if (!name) return false;
+  const target = state.teams.find((t) => t.id === teamId) || state.teams[0];
+  if (!target) return false;
+  if (!Array.isArray(target.players)) target.players = [];
+  target.players.push({ id: createId('pl'), name });
+  return true;
+}
+
+export function removeAssignedPlayer(state, playerId) {
+  for (const team of state.teams) {
+    const prevLen = (team.players || []).length;
+    team.players = (team.players || []).filter((p) => p.id !== playerId);
+    if (team.players.length !== prevLen) {
+      team.nextSpeakerIndex = 0;
+    }
+  }
+}
+
+export function allAssignedTeamsValid(state) {
+  if (!Array.isArray(state.teams) || state.teams.length < 2) return false;
+  const total = getAllAssignedPlayers(state).length;
+  if (total === 0) return true; // אם אין רשימת שחקנים כלל, עדיין מותר לשחק כקבוצות רגילות
+  return state.teams.every((t) => Array.isArray(t.players) && t.players.length >= 1);
+}
+
 
