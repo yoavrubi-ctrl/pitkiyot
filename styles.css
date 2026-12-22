@@ -1384,7 +1384,7 @@ button:disabled {
 
 .timer-hero-card {
   width: 100%;
-  padding: 24px 20px 20px;
+  padding: 18px 20px 16px;
   border-radius: var(--radius-lg);
   background: #ffffff;
   border: 1.5px solid var(--border);
@@ -1392,11 +1392,11 @@ button:disabled {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
 }
 
 .timer-giant {
-  font-size: clamp(3.6rem, 16vw, 5.4rem);
+  font-size: clamp(3.3rem, 14vw, 4.8rem);
   font-weight: 900;
   line-height: 0.95;
   letter-spacing: -0.04em;
@@ -1411,7 +1411,7 @@ button:disabled {
 }
 
 .timer-status-text {
-  font-size: 0.92rem;
+  font-size: 0.9rem;
   font-weight: 700;
   color: var(--ink-muted);
 }
@@ -1425,14 +1425,20 @@ button:disabled {
 
 .score-counter-card {
   width: 100%;
-  padding: 16px;
+  padding: 12px 14px;
   border-radius: var(--radius-md);
   background: var(--surface);
   border: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
+}
+
+.ltr-num {
+  direction: ltr;
+  unicode-bidi: isolate;
+  display: inline-block;
 }
 
 .score-counter-controls {

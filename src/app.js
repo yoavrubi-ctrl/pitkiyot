@@ -1003,7 +1003,7 @@ function renderTurnReview() {
           <span class="eyebrow">${esc(reasonText)}</span>
           <h1 class="page-title">${esc(team.name)}</h1>
         </div>
-        <div class="review-points">+${guessedCount}</div>
+        <div class="review-points" dir="ltr">+${guessedCount}</div>
       </div>
 
       <p class="subtitle">לחצו על פתקית כדי לתקן טעות לחיצה לפני שמאשרים.</p>
@@ -1243,7 +1243,7 @@ function renderTimerMode() {
 
       <div class="stack-actions">
         <button id="btn-timer-next-turn" class="btn btn-primary" data-action="timer-next-turn">
-          ${tm.turnPoints > 0 ? `שמור +${tm.turnPoints} ועבור לתור הבא` : 'עבור לקבוצה הבאה'}
+          ${tm.turnPoints > 0 ? `שמור <span class="ltr-num">+${tm.turnPoints}</span> ועבור לתור הבא` : 'עבור לקבוצה הבאה'}
         </button>
         <button id="btn-timer-next-round" class="btn btn-soft btn-sm" data-action="timer-next-round">
           ${
@@ -1750,7 +1750,7 @@ appEl.addEventListener('click', (event) => {
         if (valEl) valEl.textContent = String(next);
         if (minusEl) minusEl.disabled = next <= 0;
         if (nextBtn) {
-          nextBtn.textContent = next > 0 ? `שמור +${next} ועבור לתור הבא` : 'עבור לקבוצה הבאה';
+          nextBtn.innerHTML = next > 0 ? `שמור <span class="ltr-num">+${next}</span> ועבור לתור הבא` : 'עבור לקבוצה הבאה';
         }
       }
       break;
