@@ -1495,6 +1495,245 @@ button.score-pill:active {
 }
 
 /* ==========================================================================
+   Shared Room (4-digit code) & Odd Team Assignment
+   ========================================================================== */
+
+.room-code-card {
+  width: 100%;
+  padding: 20px 18px;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1.5px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.room-code-value {
+  font-size: clamp(3rem, 15vw, 4.4rem);
+  font-weight: 900;
+  line-height: 1;
+  letter-spacing: 0.14em;
+  font-variant-numeric: tabular-nums;
+  direction: ltr;
+  unicode-bidi: isolate;
+  color: var(--ink);
+  padding-inline-start: 0.14em;
+}
+
+.room-share-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.room-code-input {
+  text-align: center;
+  font-size: 2rem;
+  font-weight: 900;
+  letter-spacing: 0.28em;
+  font-variant-numeric: tabular-nums;
+  direction: ltr;
+  min-height: 64px;
+  padding-inline-start: 0.28em;
+}
+
+.lobby-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lobby-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.lobby-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lobby-player-name {
+  font-size: 1.02rem;
+  font-weight: 800;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lobby-badge {
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 0.82rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.lobby-badge.is-done {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success);
+}
+
+.lobby-tag-host {
+  font-size: 0.74rem;
+  font-weight: 800;
+  color: var(--round-blue);
+  background: var(--round-blue-soft);
+  border: 1px solid var(--round-blue-border);
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+}
+
+.room-ttl-note {
+  font-size: 0.82rem;
+  color: var(--ink-muted);
+  text-align: center;
+}
+
+.speaker-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-strong);
+  color: var(--ink);
+  font-size: 0.96rem;
+  font-weight: 800;
+}
+
+.speaker-pill strong {
+  color: var(--accent);
+}
+
+.assign-toolbar {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 10px;
+  align-items: end;
+}
+
+.assign-buckets {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.team-bucket {
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.team-bucket.is-empty {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+}
+
+.team-bucket-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.team-bucket-count {
+  font-size: 0.82rem;
+  font-weight: 800;
+  color: var(--ink-secondary);
+  background: var(--surface-strong);
+  padding: 5px 10px;
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.team-bucket-players {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.assign-player-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.assign-player-name {
+  font-size: 0.98rem;
+  font-weight: 800;
+  color: var(--ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.assign-player-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.team-select {
+  min-height: 34px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 0.84rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.host-note-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.join-link-bar {
+  display: flex;
+  justify-content: center;
+  padding-top: 2px;
+}
+
+/* ==========================================================================
    Toast
    ========================================================================== */
 

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pitkiyot-v4';
+const CACHE_NAME = 'pitkiyot-v5';
 const ASSETS = [
   './',
   './index.html',
@@ -6,9 +6,12 @@ const ASSETS = [
   './manifest.webmanifest',
   './src/app.js',
   './src/state.js',
+  './src/config/firebaseConfig.js',
   './src/data/words.js',
   './src/utils/audio.js',
   './src/utils/wakeLock.js',
+  './src/utils/roomSync.js',
+  './src/views/roomViews.js',
 ];
 
 self.addEventListener('install', (event) => {
@@ -26,7 +29,8 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// Network-first עם גיבוי אופליין כדי שעדכונים תמיד יגיעו מיד ועדיין יעבוד בלי אינטרנט
+// Network-first עם גיבוי אופליין כדי שעדכונים תמיד יגיעו מיד ועדיין יעבוד בלי אינטרנט.
+// בקשות חיצוניות (Firestore / Firebase CDN / Google Fonts) מוחרגות אוטומטית ע״י בדיקת origin.
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
