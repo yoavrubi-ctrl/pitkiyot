@@ -1,0 +1,13 @@
+{
+  "name": "פתקיות — משחק מילים בעברית",
+  "short_name": "פתקיות",
+  "description": "משחק פתקיות בעברית: חופשי, מילה אחת ופנטומימה עם שעון עצר לדקה ואופציה להפסקה.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#FFFFFF",
+  "theme_color": "#FFFFFF",
+  "lang": "he",
+  "dir": "rtl"
+}
